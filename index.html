@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self';script-src 'self' 'unsafe-inline';style-src 'unsafe-inline'">
+<meta name="robots" content="noindex"><meta name="theme-color" content="#1b1e23">
+<link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icon-192.png">
+<title>Phase 0 test</title>
+<style>
+body{background:#1b1e23;color:#e8eaed;font:16px/1.5 system-ui,sans-serif;max-width:42rem;margin:auto;padding:1rem}
+h1{font-size:1.4rem;margin:0}h2{font-size:1.05rem;border-top:1px solid #383d45;padding-top:1rem}
+input,select,button{font:inherit;color:inherit;background:#262a31;border:1px solid #454b55;border-radius:6px;padding:.5rem .7rem;margin:.2rem 0;max-width:100%}
+button{cursor:pointer;border-color:#2f81ff}:focus-visible{outline:3px solid #2f81ff}
+input[type=text],input[type=password]{width:100%;box-sizing:border-box}
+.warn{color:#ffd166}li{margin:.4rem 0}pre{white-space:pre-wrap;word-break:break-all;font-size:.75rem}
+#msg{position:sticky;bottom:0;background:#14345f;padding:.6rem;border-radius:6px}
+[hidden]{display:none}
+</style></head><body>
+<h1>Phase 0 test page</h1>
+<p class="warn">Fictional test data only. Never type a real password, name or note.</p>
+<p id="info"></p>
+<button id="upd" hidden>Install the update</button>
+
+<section id="gate">
+<h2 id="gtitle"></h2>
+<input id="pass" type="password" placeholder="Passphrase or recovery key" autocomplete="off">
+<button id="go"></button>
+<div id="restoreBox"><h2>Or restore a backup on this empty app</h2>
+<p>Type that backup's passphrase or recovery key above, then choose the file.</p>
+<input id="restore" type="file"></div>
+</section>
+
+<section id="rk" hidden><h2>Your recovery key</h2>
+<p>Write it on paper. It is shown only once.</p><pre id="rkText"></pre>
+<button id="rkOk">I wrote it down</button></section>
+
+<main id="app" hidden>
+<p>Check code: <b id="code"></b></p>
+<button id="lock">Lock</button>
+<h2>Items</h2>
+<select id="type"><option>note</option><option>task</option></select>
+<input id="text" type="text" dir="auto" placeholder="Fictional text, English or Persian">
+<button id="add">Add</button> <button id="samples">Add fictional samples</button>
+<input id="search" type="text" dir="auto" placeholder="Search">
+<ul id="list"></ul>
+
+<h2>Transfer and backup</h2>
+<button id="send">Send changes</button> <button id="backup">Back up</button> <button id="damage">Make damaged test file</button>
+<p>Receive a file. Leave the box empty to use your current passphrase.</p>
+<input id="fpass" type="password" placeholder="File passphrase or recovery key" autocomplete="off">
+<input id="receive" type="file">
+
+<h2>Other tests</h2>
+<input id="newpass" type="password" placeholder="New passphrase" autocomplete="off">
+<button id="change">Change passphrase</button><br>
+<button id="raw">Show stored data</button> <button id="big">Add 20,000 samples</button> <button id="erase">Erase app data</button>
+<pre id="rawOut"></pre>
+</main>
+<p id="msg" role="status">Ready.</p>
+<button id="check">Check for update</button>
+
+<script src="version.js"></script>
+<script>
+const $=id=>document.getElementById(id), E=new TextEncoder(), D=new TextDecoder(), C=crypto.subtle, ITER=600000;
+const rnd=n=>crypto.getRandomValues(new Uint8Array(n));
+const b64=u=>{let s='';u=new Uint8Array(u);for(let i=0;i<u.length;i+=8192)s+=String.fromCharCode(...u.subarray(i,i+8192));return btoa(s)};
+const un=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+const say=t=>$('msg').textContent=t, secs=t=>((performance.now()-t)/1000).toFixed(2)+' s';
+const others=new BroadcastChannel('lifeos-phase0');others.onmessage=()=>location.reload();
+let db, vault, key, raw, dev, secret, items=new Map();
+
+const req=r=>new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const open=()=>{const r=indexedDB.open('lifeos-phase0',1);r.onupgradeneeded=()=>{r.result.createObjectStore('kv');r.result.createObjectStore('rec',{keyPath:'id'})};return req(r)};
+const get=k=>req(db.transaction('kv').objectStore('kv').get(k));
+const write=(store,list,k)=>new Promise((ok,no)=>{const t=db.transaction(store,'readwrite'),s=t.objectStore(store);list.forEach(v=>k===undefined?s.put(v):s.put(v,k));t.oncomplete=ok;t.onerror=t.onabort=()=>no(t.error||Error('Saving failed. Storage may be full.'))});
+
+async function enc(k,bytes){const iv=rnd(12);return{iv:b64(iv),ct:b64(await C.encrypt({name:'AES-GCM',iv},k,bytes))}}
+const dec=(k,o)=>C.decrypt({name:'AES-GCM',iv:un(o.iv)},k,un(o.ct));
+const aes=b=>C.importKey('raw',b,'AES-GCM',false,['encrypt','decrypt']);
+async function kek(s,salt){const base=await C.importKey('raw',E.encode(s),'PBKDF2',false,['deriveKey']);
+ return C.deriveKey({name:'PBKDF2',hash:'SHA-256',salt,iterations:ITER},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt'])}
+async function wrap(s,bytes){const salt=rnd(16);return{salt:b64(salt),...await enc(await kek(s,salt),bytes)}}
+const unwrap=async(s,w)=>new Uint8Array(await dec(await kek(s,un(w.salt)),w));
+const nfc=s=>s.normalize('NFC');
+async function openKey(s,v){try{return await unwrap(nfc(s),v.wrapP)}catch(e){}
+ try{return await unwrap(s.toUpperCase().replace(/[^A-Z2-7]/g,''),v.wrapR)}catch(e){}
+ throw Error('Wrong passphrase or recovery key.')}
+
+const clearRecords=()=>new Promise((ok,no)=>{const t=db.transaction('rec','readwrite');t.objectStore('rec').clear();t.oncomplete=ok;t.onerror=t.onabort=()=>no(t.error||Error('Could not clear old data.'))});
+async function save(list){const out=[];for(let i=0;i<list.length;i+=500)out.push(...await Promise.all(list.slice(i,i+500).map(async r=>({id:r.id,...await enc(key,E.encode(JSON.stringify(r)))}))));
+ await write('rec',out);list.forEach(r=>items.set(r.id,r));others.postMessage('changed')}
+async function load(){const all=await req(db.transaction('rec').objectStore('rec').getAll());items=new Map();
+ for(let i=0;i<all.length;i+=500)(await Promise.all(all.slice(i,i+500).map(async o=>JSON.parse(D.decode(await dec(key,o)))))).forEach(r=>items.set(r.id,r))}
+
+const body=r=>[r.text,r.done];
+async function code(){const c=[...items.values()].sort((a,b)=>a.id<b.id?-1:1).map(r=>[r.id,r.type,r.alt?[body(r),body(r.alt)].map(String).sort():body(r)]);
+ const h=new Uint8Array(await C.digest('SHA-256',E.encode(JSON.stringify(c))));return [...h.slice(0,6)].map(x=>x.toString(16).padStart(2,'0')).join('').match(/..../g).join('-')}
+
+const max=(a,b)=>{const o={...a};for(const k in b)o[k]=Math.max(o[k]||0,b[k]);return o};
+function cmp(a,b){let g=0,l=0;for(const k in {...a,...b}){if((a[k]||0)>(b[k]||0))g=1;if((a[k]||0)<(b[k]||0))l=1}return g&&l?'con':g?'gt':'old'}
+const bump=r=>{r.vv={...r.vv,[dev]:(r.vv[dev]||0)+1};return r};
+
+function el(tag,text,click){const e=document.createElement(tag);e.textContent=text;if(click)e.onclick=()=>click().catch(fail);return e}
+async function render(){const q=$('search').value.toLowerCase(),t=performance.now();
+ const all=[...items.values()],hit=all.filter(r=>r.text.toLowerCase().includes(q));
+ if(q)say(`Search: ${hit.length} matches in ${secs(t)}`);
+ hit.sort((a,b)=>(!!b.alt)-(!!a.alt));
+ $('list').replaceChildren(...hit.slice(0,50).map(r=>{const li=el('li',''),s=el('span',`${r.type}${r.done?' (done)':''}: ${r.text} `);s.dir='auto';li.append(s);
+  if(r.alt){li.append(el('div',`Conflict. Other version: ${r.alt.text}${r.alt.done?' (done)':''}`));
+   for(const [label,pick] of [['Keep mine',r],['Keep other',r.alt]])li.append(el('button',label,async()=>{const n={...r,text:pick.text,done:pick.done,vv:max(r.vv,r.alt.vv)};delete n.alt;await save([bump(n)]);await render()}))}
+  else{li.append(el('button','Edit',async()=>{const x=prompt('New fictional text',r.text);if(x){await save([bump({...r,text:x})]);await render()}}));
+   if(r.type==='task')li.append(el('button','Done / not done',async()=>{await save([bump({...r,done:!r.done})]);await render()}))}
+  return li}));
+ $('code').textContent=`${await code()} (${all.length} items)`}
+
+const make=(type,text)=>bump({id:crypto.randomUUID(),type,text,done:false,vv:{}});
+async function file(name,damaged){const t=performance.now(),fk=rnd(32);
+ const f={app:'lifeos-p0',format:1,wrapP:vault.wrapP,wrapR:vault.wrapR,fileKey:await enc(key,fk),data:await enc(await aes(fk),E.encode(JSON.stringify([...items.values()])))};
+ if(damaged){const c=f.data.ct;f.data.ct=(c[0]==='A'?'B':'A')+c.slice(1)}
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(f)],{type:'application/json'}));
+ a.download=`lifeos-test-${name}-${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.json`;a.click();
+ say(`File made in ${secs(t)}: ${a.download}. Check code ${await code()}.`)}
+async function read(blob,s){let f;try{f=JSON.parse(await blob.text())}catch(e){throw Error('This file is damaged or is not a test file.')}
+ if(f.app!=='lifeos-p0'||f.format!==1)throw Error('This is not a Phase 0 test file.');
+ const bytes=await openKey(s,f);
+ try{const fk=await dec(await aes(bytes),f.fileKey);return{f,bytes,list:JSON.parse(D.decode(await dec(await aes(fk),f.data)))}}
+ catch(e){throw Error('The file was altered or damaged. Nothing changed.')}}
+
+async function receive(blob){const {list}=await read(blob,$('fpass').value||secret),changes=[];let added=0,updated=0,conflicts=0;
+ for(const r of list){const l=items.get(r.id);if(!l){changes.push(r);added++;continue}
+  const c=cmp(r.vv,l.vv);
+  if(c==='gt'){changes.push(l.alt&&!r.alt&&cmp(r.vv,l.alt.vv)!=='gt'?{...r,alt:l.alt}:r);updated++}
+  else if(c==='con'){if(l.alt&&cmp(r.vv,l.alt.vv)==='old')continue;if(String(body(r))===String(body(l))&&!l.alt)changes.push({...l,vv:max(l.vv,r.vv)});else{changes.push({...l,alt:r});conflicts++}}}
+ if(!confirm(`Apply? New: ${added}. Updated: ${updated}. Conflicts: ${conflicts}.`))return say('Cancelled. Nothing changed.');
+ await save(changes);await render();say('Received. Compare the check codes.')}
+
+function show(){$('gate').hidden=$('rk').hidden=true;$('app').hidden=false;$('pass').value='';return render()}
+async function setup(bytes){raw=bytes;key=await aes(raw);dev=await get('dev');if(!dev){dev=crypto.randomUUID();await write('kv',[dev],'dev')}}
+async function go(){const s=$('pass').value,t=performance.now();say('Working...');
+ if(vault){await setup(await openKey(s,vault));secret=nfc(s);await load();await show();return say(`Unlocked in ${secs(t)}.`)}
+ if(s.length<12)throw Error('Use at least 12 characters, for example four random words.');
+ const rec=[...rnd(32)].map(x=>'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[x%32]).join('');
+ await clearRecords();await setup(rnd(32));secret=nfc(s);
+ vault={wrapP:await wrap(secret,raw),wrapR:await wrap(rec,raw)};
+ $('rkText').textContent=rec.match(/..../g).join('-');$('gate').hidden=true;$('rk').hidden=false;say('Ready.')}
+
+const fail=e=>say('Problem: '+(e.message||e.name));
+const on=(id,fn,ev='onclick')=>$(id)[ev]=async e=>{const b=ev==='onclick'&&$(id);if(b)b.disabled=true;try{await fn(e)}catch(x){fail(x)}finally{if(b)b.disabled=false}};
+on('go',go);on('rkOk',async()=>{await write('kv',[vault],'vault');await show()});on('lock',()=>location.reload());
+on('add',async()=>{const x=$('text').value.trim();if(!x)return say('Type some fictional text first.');await save([make($('type').value,x)]);$('text').value='';await render()});
+on('samples',async()=>{await save([make('note','The purple giraffe studies clouds'),make('note','زرافه‌ی بنفش ابرها را می‌خواند (cloud 101)'),make('task','Water the imaginary cactus')]);await render()});
+on('search',render,'oninput');
+on('send',()=>file('send'));on('backup',()=>file('backup'));on('damage',()=>file('damaged',true));
+on('receive',async e=>{const b=e.target.files[0];e.target.value='';if(b){say('Working...');await receive(b);$('fpass').value=''}},'onchange');
+on('restore',async e=>{const b=e.target.files[0];e.target.value='';if(!b)return;const t=performance.now(),s=$('pass').value;say('Restoring...');
+ const {f,bytes,list}=await read(b,s);await clearRecords();await setup(bytes);secret=nfc(s);await save(list);
+ vault={wrapP:f.wrapP,wrapR:f.wrapR};await write('kv',[vault],'vault');await show();say(`Restored ${list.length} items in ${secs(t)}.`)},'onchange');
+on('change',async()=>{const s=$('newpass').value;if(s.length<12)throw Error('Use at least 12 characters.');
+ secret=nfc(s);vault={...vault,wrapP:await wrap(secret,raw)};await write('kv',[vault],'vault');others.postMessage('changed');$('newpass').value='';say('Passphrase changed. Old files still open with the old one.')});
+on('raw',async()=>{const r=await req(db.transaction('rec').objectStore('rec').getAll(null,3));$('rawOut').textContent=JSON.stringify(r,null,1)});
+on('big',async()=>{say('Creating 20,000 samples...');const t=performance.now();await save(Array.from({length:20000},(_,i)=>make('note','Invented sample number '+i)));await render();say(`Added in ${secs(t)}.`)});
+on('erase',()=>{if(!confirm('Erase all test data on this device?'))return;db.close();const r=indexedDB.deleteDatabase('lifeos-phase0');r.onsuccess=()=>location.reload();r.onblocked=()=>say('Close other copies of this app, then reopen it.')});
+
+(async()=>{db=await open();db.onversionchange=()=>{db.close();location.reload()};vault=await get('vault');
+ $('gtitle').textContent=vault?'Unlock':'Create a test passphrase';$('go').textContent=vault?'Unlock':'Create';$('restoreBox').hidden=!!vault;
+ const kept=await navigator.storage?.persist?.();$('info').textContent=`Version ${VERSION}. Persistent storage: ${kept?'granted':'not granted'}.`;
+ if(!navigator.serviceWorker)return say('This browser cannot work offline.');
+ const reg=await navigator.serviceWorker.register('sw.js',{updateViaCache:'none'});
+ const offer=()=>{if(reg.waiting&&navigator.serviceWorker.controller)$('upd').hidden=false};
+ const watch=()=>{if(reg.installing)reg.installing.onstatechange=offer};
+ offer();watch();reg.onupdatefound=watch;
+ on('upd',()=>{navigator.serviceWorker.oncontrollerchange=()=>location.reload();reg.waiting.postMessage('update')});
+ on('check',async()=>{await reg.update();say('Checked. If there is an update, a button appears at the top.')});
+ await navigator.serviceWorker.ready;say('Ready. Offline copy saved.')})().catch(fail);
+</script></body></html>
